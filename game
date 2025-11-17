@@ -1,0 +1,287 @@
+import React, { useState, useEffect, useRef } from 'react';
+
+// --- (1) タイマーロジック: useIntervalTimer ---
+
+function useIntervalTimer(status, onTimerEnd) {
+    const INTERVAL_60S = 60; 
+    const INTERVAL_120S = 120; 
+
+    const [timeLeft, setTimeLeft] = useState(0);
+    const [isRunning, setIsRunning] = useState(false);
+    const onTimerEndRef = useRef(onTimerEnd);
+    onTimerEndRef.current = onTimerEnd;
+
+    // タイマーの自動開始/リセット
+    useEffect(() => {
+        let duration = 0;
+        if (status === 'interval') duration = INTERVAL_60S;
+        else if (status === 'game-end') duration = INTERVAL_120S;
+
+        if (duration > 0) {
+            setTimeLeft(duration);
+            setIsRunning(true);
+        } else {
+            setIsRunning(false);
+            setTimeLeft(0);
+        }
+    }, [status]);
+
+    // カウントダウン
+    useEffect(() => {
+        if (!isRunning || timeLeft <= 0) {
+            if (timeLeft === 0 && isRunning) {
+                onTimerEndRef.current();
+                setIsRunning(false);
+            }
+            return;
+        }
+
+        const intervalId = setInterval(() => {
+            setTimeLeft(prevTime => prevTime - 1);
+        }, 1000);
+
+        return () => clearInterval(intervalId);
+    }, [isRunning, timeLeft]);
+
+    const toggleTimer = () => setIsRunning(prev => !prev);
+
+    return {
+        timeLeft,
+        isRunning,
+        toggleTimer,
+        formatTime: (time) => {
+            const minutes = Math.floor(time / 60);
+            const seconds = time % 60;
+            return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
+        }
+    };
+}
+
+
+// --- (2) コアロジック: useBadmintonReferee ---
+
+const initialState = {
+    scoreA: 0,
+    scoreB: 0,
+    gameCountA: 0,
+    gameCountB: 0,
+    isServingA: true, 
+    isRightCourtServer: true, // true: 偶数得点時 (右) / false: 奇数得点時 (左)
+    status: 'playing', 
+    history: [], 
+};
+
+function useBadmintonReferee() {
+    const [state, setState] = useState(initialState);
+    
+    // タイマー終了時の処理
+    const handleTimerEnd = () => {
+        // インターバル終了後、playingに戻す
+        if (state.status === 'interval') {
+            setState(prevState => ({ ...prevState, status: 'playing' }));
+        } 
+        // ゲーム間インターバル終了後、次のゲーム開始待ちにする
+        else if (state.status === 'game-end') {
+             // 審判がボタンを押すまで 'pre-game' などの待機状態に移行可能
+             setState(prevState => ({ ...prevState, status: 'ready-next-game' }));
+        }
+    };
+    
+    // タイマーHookの呼び出し
+    const timer = useIntervalTimer(state.status, handleTimerEnd);
+
+    // サーバー/ポジションを判定するヘルパー
+    const determineServer = (newScoreA, newScoreB, servingTeamIsA) => {
+        const totalScore = newScoreA + newScoreB;
+        const nextIsRightCourtServer = (totalScore % 2 === 0);
+        return { isServingA: servingTeamIsA, isRightCourtServer: nextIsRightCourtServer };
+    };
+
+    // 得点更新メイン関数
+    const handleScoreUpdate = (team) => {
+        if (state.status !== 'playing') return;
+
+        setState(prevState => ({ ...prevState, history: [...prevState.history, prevState] }));
+
+        let { scoreA, scoreB, gameCountA, gameCountB } = state;
+        const isTeamA = (team === 'A');
+        isTeamA ? scoreA++ : scoreB++;
+        
+        let nextStatus = 'playing';
+
+        // ゲーム終了判定
+        const isGameEnd = (
+            (scoreA >= 21 && scoreA - scoreB >= 2) || 
+            (scoreB >= 21 && scoreB - scoreA >= 2) ||
+            scoreA === 30 || scoreB === 30 
+        );
+
+        if (isGameEnd) {
+            isTeamA ? gameCountA++ : gameCountB++;
+            nextStatus = (gameCountA === 2 || gameCountB === 2) ? 'match-end' : 'game-end';
+            
+            setState(prevState => ({
+                ...prevState, scoreA, scoreB, gameCountA, gameCountB, status: nextStatus,
+            }));
+            return;
+        }
+
+        // 11点インターバル判定
+        if ((scoreA === 11 || scoreB === 11) && scoreA + scoreB !== 22) {
+             nextStatus = 'interval'; 
+        }
+        
+        // サーバーとポジションの更新
+        const { isServingA: nextIsServingA, isRightCourtServer } = determineServer(scoreA, scoreB, isTeamA);
+
+        setState(prevState => ({
+            ...prevState, scoreA, scoreB, isServingA: nextIsServingA, isRightCourtServer, status: nextStatus,
+        }));
+    };
+    
+    // Undo機能
+    const handleUndo = () => {
+        if (state.history.length === 0) return;
+        const previousState = state.history[state.history.length - 1]; 
+        setState(previousState);
+        setState(prevState => ({ ...prevState, history: prevState.history.slice(0, -1) }));
+    };
+
+    // 次のゲームを開始する
+    const startNextGame = () => {
+        const winnerA = state.gameCountA > state.gameCountB; // 次のサーバーの決定ロジックはルールによるが、ここでは簡易的に勝者から
+        setState(prevState => ({
+            ...prevState,
+            scoreA: 0,
+            scoreB: 0,
+            isServingA: winnerA,
+            isRightCourtServer: true,
+            status: 'playing',
+            history: [],
+        }));
+    };
+
+    return { state, handleScoreUpdate, handleUndo, startNextGame, timer };
+}
+
+
+// --- (3) UIコンポーネント ---
+
+const getStatusMessage = (status) => {
+    switch(status) {
+        case 'interval': return "⚡ 60秒インターバル (11点)";
+        case 'game-end': return "休憩 (120秒)";
+        case 'match-end': return "🎉 試合終了！";
+        case 'ready-next-game': return "▶️ 次のゲームを開始";
+        default: return "プレイ中";
+    }
+};
+
+export default function BadmintonRefereeApp() {
+    const { state, handleScoreUpdate, handleUndo, startNextGame, timer } = useBadmintonReferee();
+
+    // サーブ位置の表示
+    const servePosition = state.isRightCourtServer ? "右コート (偶数)" : "左コート (奇数)";
+
+    return (
+        <div style={styles.container}>
+            <h1 style={styles.header}>🏸 主審アプリ (バドミントン)</h1>
+            
+            {/* ゲームカウント表示 */}
+            <div style={styles.gameCount}>
+                <span style={styles.teamName}>A: {state.gameCountA}</span>
+                <span style={{ margin: '0 10px' }}>-</span>
+                <span style={styles.teamName}>B: {state.gameCountB}</span>
+            </div>
+
+            {/* メインスコアとサーバー表示 */}
+            <div style={styles.scoreBoard}>
+                {/* チームA */}
+                <div style={{ ...styles.scoreColumn, background: state.isServingA ? '#e0f7fa' : 'none' }}>
+                    <h2 style={styles.scoreText}>{state.scoreA}</h2>
+                    <p style={styles.servingStatus}>
+                        {state.isServingA ? `S: ${servePosition}` : 'レシーブ'}
+                    </p>
+                    <button 
+                        onClick={() => handleScoreUpdate('A')} 
+                        style={styles.scoreButton}
+                        disabled={state.status !== 'playing'}
+                    >
+                        A +1
+                    </button>
+                </div>
+
+                {/* 中央ステータス/タイマー */}
+                <div style={styles.centerStatus}>
+                    <p style={styles.statusText}>{getStatusMessage(state.status)}</p>
+                    {(state.status === 'interval' || state.status === 'game-end') && (
+                        <div style={styles.timerBox}>
+                            <p style={styles.timerText}>{timer.formatTime(timer.timeLeft)}</p>
+                            <button onClick={timer.toggleTimer} style={styles.timerButton}>
+                                {timer.isRunning ? '一時停止' : '再開'}
+                            </button>
+                        </div>
+                    )}
+                    {state.status === 'ready-next-game' && (
+                        <button onClick={startNextGame} style={{...styles.timerButton, backgroundColor: '#007bff'}}>
+                            ゲーム {state.gameCountA + state.gameCountB + 1} 開始
+                        </button>
+                    )}
+                </div>
+
+                {/* チームB */}
+                <div style={{ ...styles.scoreColumn, background: !state.isServingA ? '#e0f7fa' : 'none' }}>
+                    <h2 style={styles.scoreText}>{state.scoreB}</h2>
+                    <p style={styles.servingStatus}>
+                        {!state.isServingA ? `S: ${servePosition}` : 'レシーブ'}
+                    </p>
+                    <button 
+                        onClick={() => handleScoreUpdate('B')} 
+                        style={styles.scoreButton}
+                        disabled={state.status !== 'playing'}
+                    >
+                        B +1
+                    </button>
+                </div>
+            </div>
+
+            {/* アンドゥ/リセットボタン */}
+            <div style={styles.controls}>
+                <button 
+                    onClick={handleUndo} 
+                    disabled={state.history.length === 0}
+                    style={styles.controlButton}
+                >
+                    ↩️ アンドゥ
+                </button>
+                <button 
+                    onClick={() => window.confirm('本当にリセットしますか？') && setState(initialState)} 
+                    style={styles.controlButton}
+                >
+                    🚨 試合リセット
+                </button>
+            </div>
+        </div>
+    );
+}
+
+// 簡易的なCSSスタイル
+const styles = {
+    container: {
+        maxWidth: '800px', margin: '0 auto', textAlign: 'center', padding: '20px', fontFamily: 'Arial, sans-serif'
+    },
+    header: { fontSize: '24px', marginBottom: '20px' },
+    gameCount: { fontSize: '20px', marginBottom: '30px', fontWeight: 'bold' },
+    scoreBoard: { display: 'flex', justifyContent: 'space-between', marginBottom: '30px', border: '1px solid #ccc', borderRadius: '10px', overflow: 'hidden' },
+    scoreColumn: { flex: 1, padding: '20px', display: 'flex', flexDirection: 'column', alignItems: 'center' },
+    scoreText: { fontSize: '80px', margin: '10px 0', fontWeight: 'bold' },
+    scoreButton: { width: '80%', padding: '15px', fontSize: '24px', cursor: 'pointer', backgroundColor: '#4CAF50', color: 'white', border: 'none', borderRadius: '5px' },
+    servingStatus: { height: '30px', color: '#007bff', fontWeight: 'bold' },
+    centerStatus: { width: '200px', display: 'flex', flexDirection: 'column', justifyContent: 'space-around', alignItems: 'center', padding: '10px', backgroundColor: '#f4f4f4' },
+    statusText: { fontSize: '18px', fontWeight: 'bold', color: '#333' },
+    timerBox: { padding: '10px', border: '2px solid #ff9800', borderRadius: '5px' },
+    timerText: { fontSize: '40px', color: '#ff9800', margin: '0' },
+    timerButton: { marginTop: '10px', padding: '8px 15px', fontSize: '14px', cursor: 'pointer', backgroundColor: '#ff9800', color: 'white', border: 'none', borderRadius: '5px' },
+    controls: { display: 'flex', justifyContent: 'space-around' },
+    controlButton: { padding: '10px 20px', fontSize: '16px', cursor: 'pointer', border: '1px solid #ccc', borderRadius: '5px', backgroundColor: '#f0f0f0' },
+};
